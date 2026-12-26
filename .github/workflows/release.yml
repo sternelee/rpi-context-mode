@@ -73,7 +73,7 @@ jobs:
             -e REPOSITORY -e TAG \
             -e RUSTFLAGS="-C target-feature=-crt-static" \
             rust:alpine \
-            sh -ec 'apk add --no-cache git build-base binutils python3 && git config --global --add safe.directory /workspace && python3 scripts/release-asset.py package --target x86_64-unknown-linux-musl --repository "$REPOSITORY" --tag "$TAG" --out dist && if readelf -d target/release/librpi_computer_use.so | grep -Eq "libc\.so\.6|ld-linux"; then echo "glibc dependency in musl artifact" >&2; exit 1; fi && nm -D target/release/librpi_computer_use.so | grep -q " rpi_plugin_register\$"'
+            sh -ec 'apk add --no-cache git build-base binutils python3 && git config --global --add safe.directory /workspace && python3 scripts/release-asset.py package --target x86_64-unknown-linux-musl --repository "$REPOSITORY" --tag "$TAG" --out dist && if readelf -d target/release/librpi_context_mode.so | grep -Eq "libc\.so\.6|ld-linux"; then echo "glibc dependency in musl artifact" >&2; exit 1; fi && nm -D target/release/librpi_context_mode.so | grep -q " rpi_plugin_register\$"'
       - uses: actions/upload-artifact@v4
         with:
           name: asset-x86_64-unknown-linux-musl

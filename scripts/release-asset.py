@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build prebuilt rpi-computer-use release assets and the v1 release manifest.
+"""Build prebuilt rpi-context-mode release assets and the v1 release manifest.
 
 The protocol is documented at
 https://github.com/pi-rust/rpi-extension/blob/main/docs/prebuilt-distribution.md
