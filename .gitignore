@@ -1,0 +1,7 @@
+/target/
+*.log
+.rpi/
+.DS_Store
+dist/
+__pycache__/
+*.pyc

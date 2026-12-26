@@ -1,0 +1,8 @@
+{
+  "name": "rpi-context-mode",
+  "description": "为 rpi 提供沙箱代码执行、FTS5 知识库与意图检索的上下文节省扩展。",
+  "descriptionEn": "Context-saving sandboxed execution, FTS5 knowledge base and intent-driven search tools for rpi.",
+  "version": "0.1.0",
+  "type": "extension",
+  "license": "MIT"
+}
