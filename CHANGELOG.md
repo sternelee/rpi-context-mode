@@ -25,3 +25,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native prompt metadata (`register_tool_prompt`) and worker/cancellation/lifecycle
   integration for async tool calls.
 - Optional `context-mode` skill, bilingual README, CI and prebuilt release workflows.
+
+### Fixed
+
+- Shutdown now cancels active tool workers and background processes before
+  joining them, and reaps child processes instead of leaking zombies.
+- Execution capture uses bounded log files rather than reader threads, so
+  cancelled or timed-out calls cannot leave plugin threads behind.
+- `/context-mode` resolves the project cwd from host execution context.
+- `FILE_CONTENT` environment mirroring is limited to 8 KiB for cross-platform
+  environment limits; files with NUL bytes are rejected and PHP/Perl/Ruby/R/
+  Elixir bindings avoid unintended interpolation.
+- Directory walks verify symlinked files stay inside the indexed root; existing
+  parent directories are no longer chmodded; `**/` globs match root-level files.
+- IPv6 loopback URLs, SQL `LIKE` escaping, fetch cache invalidation/metrics,
+  batch `query_scope` validation and `rm`/`dd` deny-rule token matching.

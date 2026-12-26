@@ -85,9 +85,10 @@ pub fn validate_url(raw: &str) -> Result<Url, String> {
     let host = parsed
         .host_str()
         .ok_or_else(|| "URL has no host".to_string())?;
+    let host_ip = host.trim_start_matches('[').trim_end_matches(']');
     let port = parsed.port_or_known_default().unwrap_or(80);
     let strict = strict_mode();
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Ok(ip) = host_ip.parse::<IpAddr>() {
         let class = classify_ip(ip);
         if class == "block" {
             return Err(format!(
@@ -101,7 +102,7 @@ pub fn validate_url(raw: &str) -> Result<Url, String> {
         }
         return Ok(parsed);
     }
-    match (host, port).to_socket_addrs() {
+    match (host_ip, port).to_socket_addrs() {
         Ok(addresses) => {
             let mut saw_any = false;
             for address in addresses {
@@ -230,6 +231,35 @@ mod tests {
     fn allows_loopback_by_default() {
         assert!(validate_url("http://127.0.0.1:8080/docs").is_ok());
         assert!(validate_url("http://localhost:8080/docs").is_ok());
+        assert!(validate_url("http://[::1]:8080/docs").is_ok());
+    }
+
+    #[test]
+    fn fetch_local_html_converts_and_strips_scripts() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let body = "<html><body><h1>Local Docs</h1><p>Hello &amp; world</p><script>evil()</script></body></html>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let fetched = fetch(&format!("http://{addr}/doc")).unwrap();
+        assert_eq!(fetched.kind, "html");
+        assert!(fetched.text.contains("# Local Docs"), "{}", fetched.text);
+        assert!(fetched.text.contains("Hello & world"), "{}", fetched.text);
+        assert!(!fetched.text.contains("evil"), "{}", fetched.text);
+        server.join().unwrap();
     }
 
     #[test]

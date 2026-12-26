@@ -12,7 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,11 @@ pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_EXEC_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_EXECUTE_FILE_BYTES: u64 = 512 * 1024;
-const READER_GRACE: Duration = Duration::from_millis(1500);
+/// Environment blocks are size-limited (notably on Windows), so only small
+/// files are mirrored into `FILE_CONTENT`; larger files use the injected
+/// language-level variable.
+pub const FILE_CONTENT_ENV_MAX_BYTES: usize = 8 * 1024;
+const COMPILE_TIMEOUT_MS: u64 = 120_000;
 
 pub const LANGUAGES: &[&str] = &[
     "javascript",
@@ -105,6 +109,10 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
     for dir in std::env::split_paths(&path_var) {
         if dir.as_os_str().is_empty() {
             continue;
+        }
+        let exact = dir.join(name);
+        if is_executable(&exact) {
+            return Some(exact);
         }
         for ext in &extensions {
             let candidate = if ext.is_empty() {
@@ -350,10 +358,10 @@ impl Drop for Sandbox {
     }
 }
 
-#[derive(Clone)]
 struct BgProcess {
     pid: u32,
     dir: PathBuf,
+    child: Child,
 }
 
 fn background_registry() -> &'static Mutex<Vec<BgProcess>> {
@@ -368,8 +376,10 @@ pub fn cleanup_backgrounded() {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::mem::take(&mut *guard)
     };
-    for entry in entries {
+    for mut entry in entries {
         kill_pid(entry.pid);
+        let _ = entry.child.kill();
+        let _ = entry.child.wait();
         let _ = fs::remove_dir_all(&entry.dir);
     }
 }
@@ -407,40 +417,21 @@ fn kill_child(child: &mut Child) {
     kill_pid(pid);
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
-    mut reader: R,
-    buffer: Arc<Mutex<Vec<u8>>>,
-    cap_exceeded: Arc<AtomicBool>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut chunk = [0u8; 8192];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(count) => {
-                    let mut guard = buffer
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if guard.len() < MAX_OUTPUT_BYTES {
-                        let room = MAX_OUTPUT_BYTES - guard.len();
-                        guard.extend_from_slice(&chunk[..count.min(room)]);
-                        if count > room {
-                            cap_exceeded.store(true, Ordering::SeqCst);
-                        }
-                    } else {
-                        cap_exceeded.store(true, Ordering::SeqCst);
-                    }
-                }
-            }
-        }
-    })
+fn read_log_file(path: &Path, max_bytes: usize) -> String {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(_) => return String::new(),
+    };
+    let mut buffer = Vec::new();
+    let _ = file
+        .by_ref()
+        .take(max_bytes as u64)
+        .read_to_end(&mut buffer);
+    String::from_utf8_lossy(&buffer).into_owned()
 }
 
-fn take_output(buffer: &Arc<Mutex<Vec<u8>>>) -> String {
-    let guard = buffer
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    String::from_utf8_lossy(&guard).into_owned()
+fn log_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
 }
 
 /// Execute one script in a sandbox. `request.cwd` is only honored for shell.
@@ -492,18 +483,13 @@ fn execute_with_extra_env(
                 )
             })
             .collect();
-        let output = safe_command(compiler)
-            .args(&compile_args)
-            .current_dir(&sandbox.dir)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("failed to run compiler `{compiler}`: {error}"))?;
-        if !output.status.success() {
+        let compile = run_compile_step(compiler, &compile_args, &sandbox.dir, cancel)?;
+        if compile.timed_out || compile.exit_code != 0 {
             return Ok(ExecResult {
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                exit_code: output.status.code().unwrap_or(1),
-                timed_out: false,
+                stdout: compile.stdout,
+                stderr: compile.stderr,
+                exit_code: compile.exit_code,
+                timed_out: compile.timed_out,
                 backgrounded: false,
                 cap_exceeded: false,
             });
@@ -521,16 +507,23 @@ fn execute_with_extra_env(
             &mut sandbox,
             timeout_ms,
             extra_env,
+            cancel,
         );
     }
 
+    let stdout_path = sandbox.dir.join("stdout.log");
+    let stderr_path = sandbox.dir.join("stderr.log");
+    let stdout_file =
+        File::create(&stdout_path).map_err(|error| format!("cannot create stdout log: {error}"))?;
+    let stderr_file =
+        File::create(&stderr_path).map_err(|error| format!("cannot create stderr log: {error}"))?;
     let mut command = safe_command(&program);
     command
         .args(&args)
         .current_dir(&run_cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
     for (key, value) in extra_env {
         command.env(key, value);
     }
@@ -548,21 +541,10 @@ fn execute_with_extra_env(
     let mut child = command
         .spawn()
         .map_err(|error| format!("failed to spawn `{program}`: {error}"))?;
-    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
-    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-    let cap_exceeded = Arc::new(AtomicBool::new(false));
-    let stdout_reader = child
-        .stdout
-        .take()
-        .map(|pipe| spawn_reader(pipe, Arc::clone(&stdout_buf), Arc::clone(&cap_exceeded)));
-    let stderr_reader = child
-        .stderr
-        .take()
-        .map(|pipe| spawn_reader(pipe, Arc::clone(&stderr_buf), Arc::clone(&cap_exceeded)));
-
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut cap_exceeded = false;
     let mut exit_code = 1;
     loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
@@ -570,7 +552,8 @@ fn execute_with_extra_env(
             kill_child(&mut child);
             break;
         }
-        if cap_exceeded.load(Ordering::SeqCst) {
+        if log_size(&stdout_path).saturating_add(log_size(&stderr_path)) > MAX_OUTPUT_BYTES as u64 {
+            cap_exceeded = true;
             kill_child(&mut child);
             break;
         }
@@ -591,42 +574,113 @@ fn execute_with_extra_env(
             }
             Err(error) => {
                 kill_child(&mut child);
+                let _ = child.wait();
                 return Err(format!("failed while waiting for process: {error}"));
             }
         }
     }
-    if timed_out || cancelled {
-        let _ = child.try_wait();
-    }
-    // Give readers a bounded grace period; pipes close once the tree is killed.
-    let started = Instant::now();
-    while started.elapsed() < READER_GRACE {
-        let stdout_done = stdout_reader
-            .as_ref()
-            .is_none_or(|handle| handle.is_finished());
-        let stderr_done = stderr_reader
-            .as_ref()
-            .is_none_or(|handle| handle.is_finished());
-        if stdout_done && stderr_done {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    for handle in [stdout_reader, stderr_reader].into_iter().flatten() {
-        if handle.is_finished() {
-            let _ = handle.join();
-        }
+    if timed_out || cancelled || cap_exceeded {
+        let _ = child.wait();
     }
     if cancelled {
         return Err("execution cancelled".into());
     }
+    let stdout = read_log_file(&stdout_path, MAX_OUTPUT_BYTES);
+    let remaining = MAX_OUTPUT_BYTES.saturating_sub(stdout.len());
+    let stderr = read_log_file(&stderr_path, remaining.max(1));
     Ok(ExecResult {
-        stdout: take_output(&stdout_buf),
-        stderr: take_output(&stderr_buf),
+        stdout,
+        stderr,
         exit_code: if timed_out { 1 } else { exit_code },
         timed_out,
         backgrounded: false,
-        cap_exceeded: cap_exceeded.load(Ordering::SeqCst),
+        cap_exceeded,
+    })
+}
+
+struct CompileOutput {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+    timed_out: bool,
+}
+
+fn run_compile_step(
+    compiler: &str,
+    args: &[OsString],
+    dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<CompileOutput, String> {
+    let stdout_path = dir.join("compile.stdout.log");
+    let stderr_path = dir.join("compile.stderr.log");
+    let stdout_file = File::create(&stdout_path)
+        .map_err(|error| format!("cannot create compiler stdout log: {error}"))?;
+    let stderr_file = File::create(&stderr_path)
+        .map_err(|error| format!("cannot create compiler stderr log: {error}"))?;
+    let mut command = safe_command(compiler);
+    command
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("failed to run compiler `{compiler}`: {error}"))?;
+    let deadline =
+        Instant::now() + Duration::from_millis(COMPILE_TIMEOUT_MS.min(MAX_EXEC_TIMEOUT_MS));
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let mut exit_code = 1;
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            cancelled = true;
+            kill_child(&mut child);
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status
+                    .code()
+                    .unwrap_or(if status.success() { 0 } else { 1 });
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    kill_child(&mut child);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                kill_child(&mut child);
+                return Err(format!("failed while waiting for compiler: {error}"));
+            }
+        }
+    }
+    if timed_out || cancelled {
+        let _ = child.wait();
+    }
+    if cancelled {
+        return Err("execution cancelled".into());
+    }
+    Ok(CompileOutput {
+        stdout: read_log_file(&stdout_path, MAX_OUTPUT_BYTES),
+        stderr: read_log_file(&stderr_path, MAX_OUTPUT_BYTES),
+        exit_code: if timed_out { 1 } else { exit_code },
+        timed_out,
     })
 }
 
@@ -637,6 +691,7 @@ fn spawn_background(
     sandbox: &mut Sandbox,
     timeout_ms: u64,
     extra_env: &[(&str, &str)],
+    cancel: Option<&AtomicBool>,
 ) -> Result<ExecResult, String> {
     let stdout_path = sandbox.dir.join("stdout.log");
     let stderr_path = sandbox.dir.join("stderr.log");
@@ -671,13 +726,24 @@ fn spawn_background(
     let pid = child.id();
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut exited = None;
+    let mut cap_exceeded = false;
     loop {
+        if log_size(&stdout_path).saturating_add(log_size(&stderr_path)) > MAX_OUTPUT_BYTES as u64 {
+            cap_exceeded = true;
+            kill_child(&mut child);
+            break;
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 exited = Some(status.code().unwrap_or(1));
                 break;
             }
             Ok(None) => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    kill_child(&mut child);
+                    let _ = child.wait();
+                    return Err("execution cancelled".into());
+                }
                 if Instant::now() >= deadline {
                     break;
                 }
@@ -686,20 +752,22 @@ fn spawn_background(
             Err(_) => break,
         }
     }
-    let read_bounded = |path: &Path| -> String {
-        let mut file = match File::open(path) {
-            Ok(file) => file,
-            Err(_) => return String::new(),
-        };
-        let mut buffer = Vec::new();
-        let _ = file
-            .by_ref()
-            .take(MAX_OUTPUT_BYTES as u64)
-            .read_to_end(&mut buffer);
-        String::from_utf8_lossy(&buffer).into_owned()
-    };
-    let stdout = read_bounded(&stdout_path);
-    let stderr = read_bounded(&stderr_path);
+    if cap_exceeded {
+        let _ = child.wait();
+    }
+    let stdout = read_log_file(&stdout_path, MAX_OUTPUT_BYTES);
+    let remaining = MAX_OUTPUT_BYTES.saturating_sub(stdout.len());
+    let stderr = read_log_file(&stderr_path, remaining.max(1));
+    if cap_exceeded {
+        return Ok(ExecResult {
+            stdout,
+            stderr,
+            exit_code: 1,
+            timed_out: false,
+            backgrounded: false,
+            cap_exceeded: true,
+        });
+    }
     if let Some(code) = exited {
         return Ok(ExecResult {
             stdout,
@@ -719,8 +787,8 @@ fn spawn_background(
         .push(BgProcess {
             pid,
             dir: sandbox.dir.clone(),
+            child,
         });
-    drop(child);
     Ok(ExecResult {
         stdout,
         stderr,
@@ -756,6 +824,9 @@ pub fn execute_file(
         fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let content = String::from_utf8(bytes)
         .map_err(|_| format!("file is not valid UTF-8: {}", path.display()))?;
+    if content.contains('\0') {
+        return Err(format!("file contains a NUL byte: {}", path.display()));
+    }
     let code_with_content = inject_file_content(language, &content, code);
     let request = ExecRequest {
         language: language.to_string(),
@@ -765,17 +836,25 @@ pub fn execute_file(
         cwd: None,
         project_root: project_root.to_path_buf(),
     };
-    execute_with_extra_env(&request, cancel, &[("FILE_CONTENT", content.as_str())])
+    if content.len() <= FILE_CONTENT_ENV_MAX_BYTES {
+        execute_with_extra_env(&request, cancel, &[("FILE_CONTENT", content.as_str())])
+    } else {
+        execute_with_extra_env(&request, cancel, &[])
+    }
 }
 
 pub fn inject_file_content(language: &str, content: &str, code: &str) -> String {
     let literal = json_string_literal(content);
     match language.to_ascii_lowercase().as_str() {
-        "python" | "ruby" | "r" => format!("FILE_CONTENT = {literal}\n{code}"),
+        "python" => format!("FILE_CONTENT = {literal}\n{code}"),
+        "ruby" | "r" => format!("FILE_CONTENT = {}\n{code}", single_quote_literal(content)),
         "javascript" | "typescript" => format!("const FILE_CONTENT = {literal};\n{code}"),
-        "php" => format!("$FILE_CONTENT = {literal};\n{code}"),
-        "perl" => format!("my $FILE_CONTENT = {literal};\n{code}"),
-        "elixir" => format!("file_content = {literal}\n{code}"),
+        "php" => format!("$FILE_CONTENT = {};\n{code}", single_quote_literal(content)),
+        "perl" => format!(
+            "my $FILE_CONTENT = {};\n{code}",
+            single_quote_literal(content)
+        ),
+        "elixir" => format!("file_content = {}\n{code}", literal.replace("#{", "\\#{")),
         "shell" => format!("FILE_CONTENT={}\n{code}", shell_single_quote(content)),
         _ => {
             format!("// FILE_CONTENT is available in the FILE_CONTENT environment variable\n{code}")
@@ -789,6 +868,12 @@ fn json_string_literal(content: &str) -> String {
 
 fn shell_single_quote(content: &str) -> String {
     format!("'{}'", content.replace('\'', "'\\''"))
+}
+
+/// Single-quoted literal for PHP, Perl, Ruby and R: backslash and quote are
+/// the only escaped characters, and no variable/expression interpolation runs.
+fn single_quote_literal(content: &str) -> String {
+    format!("'{}'", content.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 #[derive(Debug, Clone)]
@@ -960,6 +1045,7 @@ fn run_batch_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn root() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rpi-ctx-exec-test-{}", std::process::id()));
@@ -1065,6 +1151,38 @@ mod tests {
         .unwrap();
         assert!(result.timed_out || result.cap_exceeded);
         assert!(result.stdout.len() <= MAX_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn execute_file_rejects_nul_bytes() {
+        let dir = root();
+        let file = dir.join("nul.bin");
+        fs::write(&file, b"alpha\0beta").unwrap();
+        let error = execute_file(&dir, &file, "python", "print(1)", 5000, None).unwrap_err();
+        assert!(error.contains("NUL"), "{error}");
+    }
+
+    #[test]
+    fn execute_file_injection_binds_variable_for_small_and_large_files() {
+        let small = inject_file_content("python", "a\nb", "print(FILE_CONTENT)");
+        assert!(small.starts_with("FILE_CONTENT = \"a\\nb\""));
+        let php = inject_file_content("php", "price $5 and #{x}", "echo $FILE_CONTENT;");
+        assert!(
+            php.contains("$FILE_CONTENT = 'price $5 and #{x}';"),
+            "{php}"
+        );
+        let ruby = inject_file_content("ruby", "line ' quoted", "puts FILE_CONTENT");
+        assert!(ruby.contains("FILE_CONTENT = 'line \\' quoted'"), "{ruby}");
+        let elixir = inject_file_content("elixir", "a #{1+1}", "IO.puts(file_content)");
+        assert!(elixir.contains("a \\#{1+1}"), "{elixir}");
+        let large_content = "x".repeat(FILE_CONTENT_ENV_MAX_BYTES + 1);
+        let large = inject_file_content(
+            "javascript",
+            &large_content,
+            "console.log(FILE_CONTENT.length)",
+        );
+        assert!(large.starts_with("const FILE_CONTENT = \""));
+        assert!(large.ends_with("console.log(FILE_CONTENT.length)"));
     }
 
     #[test]

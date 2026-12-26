@@ -18,16 +18,96 @@ mod util;
 use ops::ToolResult;
 use rpi_plugin_sdk::handles::ToolHandles;
 use rpi_plugin_sdk::{
-    PluginApi, StableToolSchema, StbString, StbStringRef, StepHandle, StepResult, ToolPartialCb,
+    FreeStringFn, PluginApi, RuntimeActionFn, RuntimeActionId, StableToolSchema, StbString,
+    StbStringRef, StepHandle, StepResult, ToolPartialCb,
 };
 use serde_json::{json, Value};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+struct HostFns {
+    action: RuntimeActionFn,
+    free: FreeStringFn,
+}
+
+static HOST: OnceLock<HostFns> = OnceLock::new();
+
+fn install_host(api: &PluginApi) -> bool {
+    let candidate = HostFns {
+        action: api.runtime_action,
+        free: api.free_string,
+    };
+    match HOST.get() {
+        Some(existing) => {
+            existing.action as usize == candidate.action as usize
+                && existing.free as usize == candidate.free as usize
+        }
+        None => HOST.set(candidate).is_ok(),
+    }
+}
+
+fn call_host(owner: *mut c_void, id: RuntimeActionId, args: Value) -> Result<Value, String> {
+    let Some(host) = HOST.get() else {
+        return Err("host runtime bridge is unavailable".into());
+    };
+    if owner.is_null() {
+        return Err("host runtime context is unavailable".into());
+    }
+    let input = args.to_string();
+    let mut output = StbString::empty();
+    let rc = (host.action)(
+        id as u32,
+        StbStringRef::from_str(&input),
+        &mut output,
+        owner,
+    );
+    let text = rpi_plugin_sdk::stb_take!(output, Some(host.free));
+    if rc != 0 {
+        return Err(if text.is_empty() {
+            format!("runtime action {id:?} failed")
+        } else {
+            text
+        });
+    }
+    if text.trim().is_empty() {
+        Ok(Value::Null)
+    } else {
+        serde_json::from_str(&text).map_err(|error| format!("invalid runtime response: {error}"))
+    }
+}
+
+fn active_cancels() -> &'static Mutex<Vec<Weak<AtomicBool>>> {
+    static ACTIVE: OnceLock<Mutex<Vec<Weak<AtomicBool>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_active_cancel(flag: &Arc<AtomicBool>) {
+    let mut guard = active_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|weak| weak.strong_count() > 0);
+    guard.push(Arc::downgrade(flag));
+}
+
+fn cancel_active_work() {
+    let mut guard = active_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|weak| {
+        if let Some(flag) = weak.upgrade() {
+            flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    });
+}
 
 struct WorkerState {
     handle: Option<JoinHandle<()>>,
@@ -221,6 +301,7 @@ macro_rules! tool_trampoline {
             let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
             let input = normalize_input(parsed);
             let cancel = Arc::new(AtomicBool::new(false));
+            register_active_cancel(&cancel);
             let (tx, rx) = mpsc::channel();
             let immediate_error = if !schema::is_known_tool($tool) {
                 Some(format!("unsupported tool {}", $tool))
@@ -337,33 +418,44 @@ fn format_command_result(result: Result<ToolResult, String>) -> String {
 }
 
 rpi_plugin_sdk::string_handler! {
-    fn context_mode_command(args_json, out, _user_data) {
+    fn context_mode_command(args_json, out, owner) {
         let envelope: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
         let raw = envelope.get("args").and_then(Value::as_str).unwrap_or("").trim();
         let mut parts = raw.split_whitespace();
         let action = parts.next().unwrap_or("status");
         let rest = parts.collect::<Vec<_>>().join(" ");
-        let params = json!({});
+        let cwd = call_host(owner, RuntimeActionId::GetExecutionContext, json!({}))
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|cwd| !cwd.trim().is_empty())
+                    .map(str::to_string)
+            });
+        let mut params = json!({});
+        if let Some(cwd) = &cwd {
+            params[rpi_plugin_sdk::HOST_CONTEXT_KEY] = json!({ "cwd": cwd });
+        }
         let text = match action {
             "stats" => format_command_result(ops::dispatch("ctx_stats", &params, None)),
             "insight" => format_command_result(ops::dispatch("ctx_insight", &params, None)),
             "doctor" => format_command_result(ops::dispatch("ctx_doctor", &params, None)),
             "purge" => {
                 if rest.trim() == "confirm" {
-                    format_command_result(ops::dispatch(
-                        "ctx_purge",
-                        &json!({"confirm": true, "scope": "project"}),
-                        None,
-                    ))
+                    let mut purge = json!({"confirm": true, "scope": "project"});
+                    if let Some(cwd) = &cwd {
+                        purge[rpi_plugin_sdk::HOST_CONTEXT_KEY] = json!({ "cwd": cwd });
+                    }
+                    format_command_result(ops::dispatch("ctx_purge", &purge, None))
                 } else {
                     "Refusing to purge without confirmation. Run `/context-mode purge confirm` to wipe this project's knowledge base and metrics.".to_string()
                 }
             }
             "status" => {
-                let base = rpi_plugin_sdk::HOST_CONTEXT_KEY;
-                let _ = base;
                 let root = config::canonical_project_root(
-                    &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                    &cwd.map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))),
                 );
                 let store_path = store::Store::path(&root);
                 let summary = store::Store::open(&root)
@@ -410,10 +502,12 @@ fn install_lifecycle(api: &PluginApi) -> Result<(), i32> {
 
 extern "C" fn begin_shutdown(_: *mut c_void) {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    cancel_active_work();
 }
 
 extern "C" fn finish_shutdown(_: *mut c_void) -> i32 {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    cancel_active_work();
     join_all_workers();
     exec::cleanup_backgrounded();
     0
@@ -423,6 +517,9 @@ fn register(api: &PluginApi) -> i32 {
     let Some(register_tool) = api.register_tool else {
         return 1;
     };
+    if !install_host(api) {
+        return 1;
+    }
     if let Err(rc) = install_lifecycle(api) {
         return rc;
     }
@@ -479,7 +576,7 @@ fn register(api: &PluginApi) -> i32 {
     0
 }
 
-rpi_plugin_sdk::export_shared_plugin!(register);
+rpi_plugin_sdk::export_plugin!(register);
 
 #[cfg(test)]
 mod tests {
@@ -584,15 +681,46 @@ mod tests {
     #[test]
     fn execute_returns_quickly_and_destroy_joins_worker() {
         let _guard = test_lock();
+        let temp =
+            std::env::temp_dir().join(format!("rpi-context-mode-quick-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp);
+        let db = config::store_path(&temp);
         let started = std::time::Instant::now();
-        let handle = exec_stats(
-            StbStringRef::from_str("call"),
-            params(json!({"arguments": {}})),
-            None,
-        );
+        let input = json!({"arguments": {}, "__rpi": {"cwd": temp.to_string_lossy()}});
+        let handle = exec_stats(StbStringRef::from_str("call"), params(input), None);
         assert!(!handle.is_null());
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
         destroy(handle);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(format!("{}-wal", db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn active_cancel_registry_cancels_workers_on_shutdown() {
+        let _guard = test_lock();
+        let previous = SHUTTING_DOWN.swap(false, Ordering::SeqCst);
+        let temp =
+            std::env::temp_dir().join(format!("rpi-context-mode-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let _ = std::fs::create_dir_all(&temp);
+        let input = json!({
+            "arguments": {"language": "shell", "code": "sleep 5", "timeout": 5000},
+            "__rpi": {"cwd": temp.to_string_lossy()}
+        });
+        let db = config::store_path(&temp);
+        let handle = exec_execute(StbStringRef::from_str("call"), params(input), None);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let started = std::time::Instant::now();
+        cancel_active_work();
+        destroy(handle);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(format!("{}-wal", db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+        let _ = std::fs::remove_dir_all(&temp);
+        SHUTTING_DOWN.store(previous, Ordering::SeqCst);
     }
 
     #[test]

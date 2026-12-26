@@ -94,6 +94,9 @@ pub fn ensure_parent(path: &Path) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
     fs::create_dir_all(parent)
         .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     #[cfg(unix)]
@@ -266,13 +269,18 @@ pub fn check_shell_command(command: &str) -> Result<(), String> {
         }
         if head_lower == "rm" {
             let recursive = tokens[index + 1..].iter().any(|token| {
+                if *token == "--recursive" {
+                    return true;
+                }
                 token.starts_with('-')
                     && !token.starts_with("--")
                     && token.chars().any(|ch| matches!(ch, 'r' | 'R'))
             });
-            let root_target = tokens[index + 1..]
-                .iter()
-                .any(|token| *token == "/" || *token == "/*");
+            let root_target = tokens[index + 1..].iter().any(|token| {
+                !token.is_empty()
+                    && token.chars().all(|ch| ch == '/' || ch == '*')
+                    && token.contains('/')
+            });
             if recursive && root_target {
                 return Err(
                     "command blocked by security policy: recursive removal of / is not allowed"
@@ -333,6 +341,20 @@ mod tests {
         assert!(sensitive_path_reason(Path::new("/project/.env")).is_some());
         assert!(sensitive_path_reason(Path::new("/home/u/.ssh/id_rsa")).is_some());
         assert!(sensitive_path_reason(Path::new("/project/docs/readme.md")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_parent_does_not_chmod_existing_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("perms");
+        let nested = root.join("shared");
+        fs::create_dir_all(&nested).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_parent(&nested.join("store.db")).unwrap();
+        let mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

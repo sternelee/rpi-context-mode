@@ -97,8 +97,10 @@ produce a clear error; run `ctx_doctor` to list what is available.
 `ctx_execute_file` binds the file contents before your code for
 JavaScript/TypeScript (`const FILE_CONTENT`), Python/Ruby/R (`FILE_CONTENT`),
 PHP/Perl (`$FILE_CONTENT`), shell (`$FILE_CONTENT`) and Elixir
-(`file_content`). `FILE_CONTENT` is also always passed as an environment variable; Go and Rust
-scripts can read it from the environment. The path must stay inside the project root and is checked
+(`file_content`). Files are limited to 512 KiB. `FILE_CONTENT` is also passed as
+an environment variable for files up to 8 KiB (environment blocks are size-limited); Go and Rust scripts can
+read the environment variable for those smaller files. Files containing a NUL
+byte are rejected. The path must stay inside the project root and is checked
 against sensitive-file patterns.
 
 ## Indexing and search

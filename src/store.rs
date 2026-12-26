@@ -60,6 +60,14 @@ pub struct Store {
     conn: Connection,
 }
 
+fn like_pattern(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -347,8 +355,7 @@ impl Store {
             ORDER BY rank
             LIMIT ?5
         "#;
-        let source_pattern =
-            source.map(|value| format!("%{}%", value.replace('%', "\\%").replace('_', "\\_")));
+        let source_pattern = source.map(like_pattern);
         let mut stmt = self
             .conn
             .prepare(sql)
@@ -397,8 +404,7 @@ impl Store {
             ORDER BY c.created_at DESC, c.id DESC
             LIMIT ?5
         "#;
-        let source_pattern =
-            source.map(|value| format!("%{}%", value.replace('%', "\\%").replace('_', "\\_")));
+        let source_pattern = source.map(like_pattern);
         let mut stmt = self
             .conn
             .prepare(sql)
@@ -455,8 +461,7 @@ impl Store {
             ORDER BY c.created_at DESC, c.id DESC
             LIMIT ?5
         "#;
-        let source_pattern =
-            source.map(|value| format!("%{}%", value.replace('%', "\\%").replace('_', "\\_")));
+        let source_pattern = source.map(like_pattern);
         let mut stmt = self
             .conn
             .prepare(sql)
@@ -568,7 +573,7 @@ impl Store {
     }
 
     pub fn purge_source(&self, source: &str) -> Result<usize, String> {
-        let pattern = format!("%{}%", source.replace('%', "\\%").replace('_', "\\_"));
+        let pattern = like_pattern(source);
         let count: i64 = self
             .conn
             .query_row(
@@ -577,6 +582,14 @@ impl Store {
                 |row| row.get(0),
             )
             .unwrap_or(0);
+        // Delete chunks explicitly so the FTS delete trigger fires for every
+        // row instead of relying on foreign-key cascade behavior.
+        self.conn
+            .execute(
+                "DELETE FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE label LIKE ?1 ESCAPE '\\')",
+                params![pattern],
+            )
+            .map_err(|error| format!("cannot purge chunks: {error}"))?;
         self.conn
             .execute(
                 "DELETE FROM sources WHERE label LIKE ?1 ESCAPE '\\'",

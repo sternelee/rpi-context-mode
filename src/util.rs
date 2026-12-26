@@ -148,6 +148,18 @@ pub fn glob_match(pattern: &str, value: &str) -> bool {
             return v.is_empty();
         }
         if p.len() >= 2 && p[0] == b'*' && p[1] == b'*' {
+            if p.len() >= 3 && p[2] == b'/' {
+                let rest = &p[3..];
+                if inner(rest, v) {
+                    return true;
+                }
+                for i in 0..v.len() {
+                    if v[i] == b'/' && inner(rest, &v[i + 1..]) {
+                        return true;
+                    }
+                }
+                return false;
+            }
             let rest = &p[2..];
             for i in 0..=v.len() {
                 if inner(rest, &v[i..]) {
@@ -372,6 +384,8 @@ mod tests {
     fn globs_match_segments() {
         assert!(!glob_match("*.rs", "src/lib.rs"));
         assert!(glob_match("**/*.rs", "src/lib.rs"));
+        assert!(glob_match("**/*.md", "README.md"));
+        assert!(glob_match("**/*.md", "docs/guide.md"));
         assert!(glob_match("*.rs", "lib.rs"));
         assert!(matches_any("src/lib.rs", &["src/*.rs".into()]));
         assert!(matches_any("docs/readme.md", &["readme.md".into()]));

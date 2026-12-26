@@ -82,9 +82,11 @@ rpi install rpi-context-mode --github sternelee/rpi-context-mode
 （`dotnet-script` 或 `dotnet script`）。缺少运行时会返回明确错误；可用
 `ctx_doctor` 查看当前可用项。
 
-`ctx_execute_file` 会在代码前注入文件内容：JavaScript/TypeScript 为
+`ctx_execute_file` 限制文件最大 512 KiB，并在代码前注入文件内容：JavaScript/TypeScript 为
 `const FILE_CONTENT`，Python/Ruby/R 为 `FILE_CONTENT`，PHP/Perl 为
-`$FILE_CONTENT`，Shell 为 `$FILE_CONTENT`，Elixir 为 `file_content`；同时始终设置 `FILE_CONTENT` 环境变量；Go/Rust 脚本可从环境变量读取。路径必须留在项目根目录内，并经过
+`$FILE_CONTENT`，Shell 为 `$FILE_CONTENT`，Elixir 为 `file_content`；文件不超过
+8 KiB 时同时设置 `FILE_CONTENT` 环境变量（环境块有大小限制），Go/Rust 脚本可从
+环境变量读取。包含 NUL 字节的文件会被拒绝。路径必须留在项目根目录内，并经过
 敏感文件规则检查。
 
 ## 索引与检索

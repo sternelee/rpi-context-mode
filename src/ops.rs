@@ -623,7 +623,15 @@ fn ctx_batch_execute(
         Some(raw) if !raw.trim().is_empty() => Some(config::resolve_project_contained(root, &raw)?),
         _ => None,
     };
-    let global_scope = opt_string(params, "query_scope")?.as_deref() == Some("global");
+    let global_scope = match opt_string(params, "query_scope")?.as_deref() {
+        None | Some("batch") => false,
+        Some("global") => true,
+        Some(other) => {
+            return Err(format!(
+                "`query_scope` must be 'batch' or 'global', got '{other}'"
+            ))
+        }
+    };
 
     let batch_commands: Vec<BatchCommand> = commands
         .iter()
@@ -1067,6 +1075,12 @@ fn walk_directory(
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
+        if is_symlink && follow_symlinks {
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !canonical.starts_with(root) {
+                continue;
+            }
+        }
         let relative = config::workspace_relative(&path, root);
         if metadata.is_dir() {
             if config::DEFAULT_IGNORED_DIRS.contains(&file_name.as_str()) {
@@ -1355,7 +1369,9 @@ fn ctx_fetch_and_index(
         }
         requests.push(FetchRequest {
             url: url.trim().to_string(),
-            source: source.filter(|value| !value.trim().is_empty()),
+            source: source
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
         });
     } else {
         return Ok(ToolResult::err(
@@ -1365,7 +1381,7 @@ fn ctx_fetch_and_index(
     let is_legacy_single = requests.len() == 1 && params.get("requests").is_none();
     let force = opt_bool(params, "force")?.unwrap_or(false);
     let ttl_ms = opt_u64(params, "ttl")?
-        .map(|value| value as i64)
+        .map(|value| value.min(i64::MAX as u64) as i64)
         .unwrap_or(FETCH_TTL_MS)
         .max(0);
     let concurrency = opt_u64(params, "concurrency")?.unwrap_or(1).clamp(1, 8) as usize;
@@ -1397,6 +1413,8 @@ fn ctx_fetch_and_index(
                 let age = now.saturating_sub(fetched_at);
                 if age < ttl_ms {
                     let source_chunks = store.source_chunks_for_label(&label);
+                    record_metric(store, "cache_hits", 1);
+                    record_metric(store, "cache_bytes_saved", source_chunks as i64 * 1600);
                     outcomes[index] = Some(FetchOutcome::Cached {
                         label,
                         chunks: source_chunks,
@@ -1449,6 +1467,10 @@ fn ctx_fetch_and_index(
         });
         collected.into_inner().unwrap_or_default()
     };
+
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err("fetch cancelled".into());
+    }
 
     // 3. Serial index drain.
     for (index, result) in fetched_results {
@@ -1612,8 +1634,6 @@ fn render_single_fetch(outcome: &FetchOutcome, store: &Store) -> ToolResult {
             age_ms,
             ttl_ms,
         } => {
-            record_metric(store, "cache_hits", 1);
-            record_metric(store, "cache_bytes_saved", (*chunks as i64) * 1600);
             ToolResult::ok(format!(
                 "Cached: **{}** — {} sections, indexed {} (fresh, TTL: {}).\nTo refresh: call ctx_fetch_and_index again with `force: true`.\n\nYou MUST call ctx_search() to answer questions about this content — this cached response contains no content.\nUse: ctx_search(queries: [...], source: \"{}\")",
                 label,
@@ -2178,6 +2198,60 @@ mod tests {
         );
         assert!(result.text.contains("Runtimes:"));
         assert!(result.text.contains("Plugin ABI"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_walk_skips_symlink_files_escaping_root() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new("symlink");
+        let outside = fixture.root.parent().unwrap().join(format!(
+            "rpi-context-mode-outside-{}.txt",
+            std::process::id()
+        ));
+        fs::write(&outside, "OUTSIDESECRET12345").unwrap();
+        fs::create_dir_all(fixture.root.join("docs")).unwrap();
+        fs::write(fixture.root.join("docs/inside.txt"), "inside token").unwrap();
+        let _ = symlink(&outside, fixture.root.join("docs/escape.txt"));
+        let result = dispatch(
+            "ctx_index",
+            &fixture.params(json!({
+                "path": "docs",
+                "source": "symlink-docs",
+                "followSymlinks": true
+            })),
+            None,
+        )
+        .unwrap();
+        assert!(!result.is_error, "{}", result.text);
+        assert!(result.text.contains("Indexed 1 file"), "{}", result.text);
+        let search = dispatch(
+            "ctx_search",
+            &fixture.params(json!({"queries": ["OUTSIDESECRET"]})),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !search.text.contains("OUTSIDE-SECRET-TOKEN"),
+            "{}",
+            search.text
+        );
+        let _ = fs::remove_file(outside);
+    }
+
+    #[test]
+    fn batch_rejects_invalid_query_scope() {
+        let fixture = Fixture::new("scope");
+        let result = dispatch(
+            "ctx_batch_execute",
+            &fixture.params(json!({
+                "commands": [{"label": "one", "command": "echo hi"}],
+                "queries": ["hi"],
+                "query_scope": "bogus"
+            })),
+            None,
+        );
+        assert!(result.is_err());
     }
 
     #[test]

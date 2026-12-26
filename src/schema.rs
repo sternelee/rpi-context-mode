@@ -33,7 +33,7 @@ EXAMPLE: ctx_execute(language: \"shell\", code: \"git log -10 --oneline\")"
             "Analyze one local workspace file through the sandboxed `FILE_CONTENT` variable; only printed findings enter the conversation.\n\n\
 WHEN:\n  - Summarize, filter, count, parse, or inspect a large or structured file\n  - Derived facts are needed without loading the complete file into conversation memory\n  - Large derived output should be indexed for later search; provide a specific `intent`\n\n\
 WHEN NOT:\n  - Exact file contents are needed for an edit; use the native read tool\n  - One known line or small range can be returned directly\n\n\
-RETURNS:\n  Printed output, or focused indexed previews when `intent` is set and output is large. `FILE_CONTENT` itself stays in the sandbox. The path must stay inside the project root and is checked against sensitive-file patterns. `FILE_CONTENT` is bound for JavaScript/TypeScript (`const FILE_CONTENT`), Python/Ruby/R (`FILE_CONTENT`), PHP/Perl (`$FILE_CONTENT`), Shell (`$FILE_CONTENT`) and Elixir (`file_content`); it is also always set as an environment variable (other languages can read it from the environment).\n\n\
+RETURNS:\n  Printed output, or focused indexed previews when `intent` is set and output is large. `FILE_CONTENT` itself stays in the sandbox. The path must stay inside the project root and is checked against sensitive-file patterns. `FILE_CONTENT` is bound for JavaScript/TypeScript (`const FILE_CONTENT`), Python/Ruby/R (`FILE_CONTENT`), PHP/Perl (`$FILE_CONTENT`), Shell (`$FILE_CONTENT`) and Elixir (`file_content`); it is also set as an environment variable for files up to 8 KiB; other languages (for example Go or Rust) can read that environment variable for small files, while larger files only expose the language-level binding.\n\n\
 EXAMPLE: ctx_execute_file(path: \"huge.log\", language: \"javascript\", code: \"const errors = FILE_CONTENT.split('\\\\n').filter(line => /ERROR|FATAL/.test(line)); console.log(errors.slice(-20).join('\\\\n'))\")"
         }
         "ctx_batch_execute" => {
@@ -45,7 +45,7 @@ EXAMPLE: ctx_batch_execute(commands: [{label: \"issues\", command: \"gh issue li
         }
         "ctx_index" => {
             "Store local or inline reference material as searchable chunks for later ctx_search queries.\n\n\
-Provide at least one input: `content` (inline text) or `path` (file/directory). Calls with neither are rejected.\n\n\
+Provide at least one input: `content` (inline text) or `path` (file/directory). Calls with neither are rejected; when both are supplied, `content` is indexed and `path` is ignored.\n\n\
 WHEN:\n  - Retain documentation, API references, code examples, READMEs, or migration guides\n  - Index a local file or bounded directory without returning raw bytes\n  - Precise passages from the same material will be needed later\n\n\
 WHEN NOT:\n  - The source is a URL; use ctx_fetch_and_index\n  - Data is ephemeral log/build output that only needs one analysis; use ctx_execute or ctx_execute_file\n\n\
 RETURNS:\n  Chunk counts, source label, and a ctx_search call shape. Stored content is returned only through later focused searches. Files are bounded to 2 MiB each and 16 MiB per directory call; default directory walk allows 200 files, depth 5, and skips node_modules/.git/dist/build/.next/coverage/.venv/__pycache__/target. Sensitive paths (.env, keys, .ssh, .aws, credentials) are denied unless RPI_CONTEXT_MODE_ALLOW_SENSITIVE=1."
@@ -141,7 +141,7 @@ pub fn parameters(name: &str) -> Value {
                 },
                 "code": {
                     "type": "string",
-                    "description": "Code that processes `FILE_CONTENT` (available as a variable and an environment variable). Print a bounded summary."
+                    "description": "Code that processes `FILE_CONTENT` (available as a language-level variable, and as an environment variable for files up to 8 KiB). Print a bounded summary."
                 },
                 "timeout": {
                     "type": "integer",
